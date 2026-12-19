@@ -263,6 +263,7 @@
     let tg = null;
     let userData = null;
     let isWatchingAd = false;
+    let rewardSaveQueue = Promise.resolve();
     let currentUserId = null;
     let userDisplayName = 'User';
     let pendingDirectReward = false;
@@ -637,7 +638,8 @@
 
         // Monetag resolves even for an early close; only a valued event earns points.
         if (result && result.reward_event_type === 'valued') {
-          await giveReward();
+          // Credit locally immediately; persist safely in the background.
+          giveReward();
         } else {
           // No popup after returning/closing an unvalued ad. No reward is granted.
           console.info('Monetag event was not valued; no reward granted.');
@@ -705,43 +707,43 @@
       return String(currentUserId) + '_' + randomPart;
     }
 
-    async function giveReward() {
-      if (!userData || !db) {
-        showToast('ডাটাবেসে সংযোগ নেই। পয়েন্ট যোগ হয়নি; আবার চেষ্টা করুন।');
+    function giveReward() {
+      if (!userData || !db || !currentUserId) {
+        console.warn('Reward cannot be queued: Firebase/user is unavailable.');
         return;
       }
       if (!adsEnabled) {
-        showToast('এডমিন কাজ বন্ধ রেখেছেন। পয়েন্ট যোগ হয়নি।');
+        console.warn('Reward not queued because ads are disabled.');
         return;
       }
 
-      // Optimistic display, but the authoritative credit is an atomic Firestore transaction.
       const rewardId = makeRewardId();
       const pendingKey = 'abidsheikh001_pending_rewards_' + currentUserId;
       let pending = [];
       try { pending = JSON.parse(localStorage.getItem(pendingKey) || '[]'); } catch (_) {}
+      if (!Array.isArray(pending)) pending = [];
       pending.push(rewardId);
       try { localStorage.setItem(pendingKey, JSON.stringify(pending)); } catch (_) {}
 
-      const btn = $('#btn-watch-ad');
-      if (btn) btn.disabled = true;
-      try {
-        const credited = await creditRewardOnce(rewardId);
-        if (credited) {
-          userData.current_points = Number(userData.current_points || 0) + 1;
-          userData.current_balance = Number(userData.current_balance || 0) + 0.08;
-        }
-        saveCache();
-        updateUI();
-        pending = pending.filter(id => id !== rewardId);
-        try { localStorage.setItem(pendingKey, JSON.stringify(pending)); } catch (_) {}
-        // Reward credited silently; no success popup.
-      } catch (err) {
-        // Keep the pending reward for recovery on next app launch; avoid popup after ad return.
-        console.error('Reward transaction failed; pending reward will be retried:', err);
-      } finally {
-        updateUI();
-      }
+      // Update the visible balance immediately after Monetag confirms a valued event.
+      // Firestore remains authoritative; pending IDs allow recovery if the app closes.
+      userData.current_points = Number(userData.current_points || 0) + 1;
+      userData.current_balance = Number((Number(userData.current_balance || 0) + 0.08).toFixed(2));
+      saveCache();
+      updateUI();
+
+      // Serialize background writes so pending-list updates cannot overwrite each other.
+      rewardSaveQueue = rewardSaveQueue.then(async function () {
+        await creditRewardOnce(rewardId);
+        let latest = [];
+        try { latest = JSON.parse(localStorage.getItem(pendingKey) || '[]'); } catch (_) {}
+        if (!Array.isArray(latest)) latest = [];
+        latest = latest.filter(id => id !== rewardId);
+        try { localStorage.setItem(pendingKey, JSON.stringify(latest)); } catch (_) {}
+      }).catch(function (err) {
+        // Leave the ID in local storage; recoverPendingRewards() retries it next launch.
+        console.error('Reward save failed; pending reward retained for recovery:', err);
+      });
     }
 
     async function creditRewardOnce(rewardId) {
